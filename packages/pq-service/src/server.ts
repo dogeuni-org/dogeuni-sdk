@@ -31,7 +31,7 @@ export function startServerFromEnv() {
   const host = process.env.HOST ?? '0.0.0.0';
   const dbPath = process.env.PQ_DB_PATH ?? './pq-registry.sqlite';
   const utxoUrl = process.env.UTXO_API_URL ?? 'https://utxo.dogeuni.com';
-  const cardinalsUrl = process.env.CARDINALS_API_URL ?? 'http://127.0.0.1:8080';
+  const cardinalsUrl = process.env.CARDINALS_API_URL ?? 'https://api.dogeuni.com';
   const rpcUrl = process.env.DOGE_RPC_URL;
   const rpcUser = process.env.DOGE_RPC_USER;
   const rpcPass = process.env.DOGE_RPC_PASS;
