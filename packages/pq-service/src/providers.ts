@@ -166,99 +166,231 @@ export class HttpDogeRpcClient implements DogeRpcProvider {
   }
 }
 
+function isNotFoundErrorMessage(msg?: string): boolean {
+  if (!msg) return false;
+  return /not found/i.test(msg);
+}
+
+function dogeDecimalToKoinuString(value: number | string | undefined): string {
+  if (value === undefined || value === null) return '0';
+  let str = typeof value === 'number' ? value.toFixed(8) : String(value).trim();
+  if (!str) return '0';
+  if (/^[+-]?\d+(\.\d+)?[eE][+-]?\d+$/.test(str)) {
+    const num = Number(str);
+    if (!Number.isFinite(num) || num <= 0) return '0';
+    str = num.toFixed(8);
+  }
+  if (str.startsWith('-')) return '0';
+  if (str.startsWith('+')) str = str.slice(1);
+  const parts = str.split('.');
+  const whole = (parts[0] ?? '0').replace(/^0+(?=\d)/, '') || '0';
+  const frac = (parts[1] ?? '').padEnd(8, '0').slice(0, 8);
+  if (!/^\d+$/.test(whole) || !/^\d{8}$/.test(frac)) return '0';
+  return (BigInt(whole) * 100_000_000n + BigInt(frac)).toString();
+}
+
+function parseKoinuUnits(units?: string | number, fallbackDoge?: number | string): string {
+  if (units !== undefined && units !== null) {
+    const cleaned = String(units).trim();
+    if (/^\d+$/.test(cleaned)) {
+      return BigInt(cleaned).toString();
+    }
+  }
+  return dogeDecimalToKoinuString(fallbackDoge);
+}
+
+interface UtxoBalanceResponse {
+  balance?: number | string;
+  balance_units?: string;
+  error?: string;
+}
+
+interface UtxoListResponse {
+  utxo?: Array<unknown> | null;
+  error?: string;
+}
+
+interface UtxoTxVin {
+  address?: string;
+  addresses?: string[];
+}
+
+interface UtxoTxItem {
+  txid: string;
+  height?: number;
+  time?: number;
+  vins?: UtxoTxVin[];
+}
+
+interface UtxoTxByAddressResponse {
+  state?: number;
+  tx?: UtxoTxItem[] | null;
+  error?: string;
+}
+
 /**
- * HTTP client for Blockbook / utxo.dogeuni.com style Dogecoin address indexers.
+ * HTTP client for the production utxo.dogeuni.com Dogecoin address indexer
+ * (form-POST endpoints: /getBalance, /utxo, /getTxByAddress).
  */
 export class HttpUtxoIndexClient implements UtxoAuditProvider {
   private readonly baseUrl: string;
   private readonly richListUrl?: string;
   private readonly circulatingDoge: string;
   private readonly timeoutMs: number;
+  private readonly pageSize: number;
+  private readonly maxHistoryPages: number;
 
   constructor(options: {
     baseUrl: string;
     richListUrl?: string;
     circulatingDoge?: string;
     timeoutMs?: number;
+    pageSize?: number;
+    maxHistoryPages?: number;
   }) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, '');
     this.richListUrl = options.richListUrl;
     this.circulatingDoge = options.circulatingDoge ?? '156800000000';
     this.timeoutMs = options.timeoutMs ?? 15_000;
+    this.pageSize = Math.max(1, options.pageSize ?? 50);
+    this.maxHistoryPages = Math.max(1, options.maxHistoryPages ?? 5);
   }
 
-  async getAddressSummary(address: string): Promise<AddressChainSummary> {
+  private async postForm<T>(endpoint: string, params: Record<string, string>): Promise<T> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
-      const url = `${this.baseUrl}/api/v2/address/${encodeURIComponent(address)}?details=txs&pageSize=1000`;
-      const res = await fetch(url, { signal: controller.signal });
+      const body = new URLSearchParams(params).toString();
+      const res = await fetch(`${this.baseUrl}${endpoint}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'application/json',
+        },
+        body,
+        signal: controller.signal,
+      });
       if (!res.ok) {
-        throw new IndexerUnavailableError(`UTXO indexer HTTP ${res.status}`);
+        throw new IndexerUnavailableError(`UTXO indexer HTTP ${res.status} on ${endpoint}`);
       }
-      const data = (await res.json()) as {
-        balance?: string;
-        utxoCount?: number;
-        txs?: number;
-        totalSent?: string;
-        transactions?: Array<{
-          txid: string;
-          blockHeight?: number;
-          blockTime?: number;
-          vin?: Array<{ addresses?: string[]; hex?: string }>;
-        }>;
-      };
+      return (await res.json()) as T;
+    } catch (err) {
+      if (err instanceof IndexerUnavailableError) throw err;
+      throw new IndexerUnavailableError(
+        `UTXO indexer request failed on ${endpoint}: ${(err as Error).message}`
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
-      const balanceKoinu = data.balance ?? '0';
-      const transactions = data.transactions ?? [];
-      const spends: Array<{ txid: string; height: number; time: number }> = [];
+  private async fetchBalanceKoinu(address: string): Promise<string> {
+    const data = await this.postForm<UtxoBalanceResponse>('/getBalance', { address });
+    if (data.error) {
+      if (isNotFoundErrorMessage(data.error)) {
+        return '0';
+      }
+      throw new IndexerUnavailableError(`UTXO indexer /getBalance error: ${data.error}`);
+    }
+    return parseKoinuUnits(data.balance_units, data.balance);
+  }
 
-      for (const tx of transactions) {
-        const spentByAddr = (tx.vin ?? []).some((v) => (v.addresses ?? []).includes(address));
-        if (spentByAddr) {
-          spends.push({
+  private async fetchUtxoCount(address: string): Promise<number> {
+    const data = await this.postForm<UtxoListResponse>('/utxo', {
+      address,
+      amount: '10000000000000',
+      count: '10000000000',
+      small_change: '0',
+    });
+    if (data.error) {
+      if (isNotFoundErrorMessage(data.error)) {
+        return 0;
+      }
+      throw new IndexerUnavailableError(`UTXO indexer /utxo error: ${data.error}`);
+    }
+    return Array.isArray(data.utxo) ? data.utxo.length : 0;
+  }
+
+  private async fetchSpendHistory(
+    address: string
+  ): Promise<{ spendCount: number; firstSpend: FirstSpendInfo | null }> {
+    const spendsByTxid = new Map<string, FirstSpendInfo>();
+
+    for (let page = 0; page < this.maxHistoryPages; page++) {
+      let data: UtxoTxByAddressResponse;
+      try {
+        data = await this.postForm<UtxoTxByAddressResponse>('/getTxByAddress', {
+          address,
+          limit: String(this.pageSize),
+          offset: String(page * this.pageSize),
+        });
+      } catch (err) {
+        if (page > 0 && spendsByTxid.size > 0) {
+          break;
+        }
+        throw err;
+      }
+
+      if (data.error) {
+        if (isNotFoundErrorMessage(data.error)) {
+          break;
+        }
+        if (page > 0 && spendsByTxid.size > 0) {
+          break;
+        }
+        throw new IndexerUnavailableError(`UTXO indexer /getTxByAddress error: ${data.error}`);
+      }
+
+      if (data.state === 1) {
+        throw new IndexerUnavailableError(
+          'UTXO indexer is still building address history (state=1)'
+        );
+      }
+
+      const txs = Array.isArray(data.tx) ? data.tx : [];
+      for (const tx of txs) {
+        const spentByAddr = (tx.vins ?? []).some(
+          (v) => v.address === address || (v.addresses ?? []).includes(address)
+        );
+        if (spentByAddr && tx.txid && !spendsByTxid.has(tx.txid)) {
+          spendsByTxid.set(tx.txid, {
             txid: tx.txid,
-            height: tx.blockHeight ?? 0,
-            time: tx.blockTime ?? 0,
+            height: tx.height ?? 0,
+            time: tx.time ?? 0,
           });
         }
       }
 
-      // Sort ascending by block height/time to find the earliest public-key exposure
-      spends.sort((a, b) => (a.height !== b.height ? a.height - b.height : a.time - b.time));
-
-      let spendCount = spends.length;
-      if (spendCount === 0 && data.totalSent && BigInt(data.totalSent) > 0n) {
-        spendCount = 1;
+      if (txs.length < this.pageSize) {
+        break;
       }
-
-      const utxoUrl = `${this.baseUrl}/api/v2/utxo/${encodeURIComponent(address)}`;
-      let utxoCount = data.utxoCount ?? 0;
-      if (data.utxoCount === undefined) {
-        try {
-          const utxoRes = await fetch(utxoUrl, { signal: controller.signal });
-          if (utxoRes.ok) {
-            const utxos = (await utxoRes.json()) as unknown[];
-            utxoCount = Array.isArray(utxos) ? utxos.length : 0;
-          }
-        } catch {
-          // keep fallback 0
-        }
-      }
-
-      return {
-        address,
-        balanceKoinu,
-        utxoCount,
-        spendCount,
-        firstSpend: spends.length > 0 ? spends[0] : null,
-      };
-    } catch (err) {
-      if (err instanceof IndexerUnavailableError) throw err;
-      throw new IndexerUnavailableError(`UTXO indexer request failed: ${(err as Error).message}`);
-    } finally {
-      clearTimeout(timer);
     }
+
+    const spends = Array.from(spendsByTxid.values());
+    // Sort ascending by block height/time to identify the earliest observed public-key exposure
+    spends.sort((a, b) => (a.height !== b.height ? a.height - b.height : a.time - b.time));
+
+    return {
+      spendCount: spends.length,
+      firstSpend: spends.length > 0 ? spends[0] : null,
+    };
+  }
+
+  async getAddressSummary(address: string): Promise<AddressChainSummary> {
+    const [balanceKoinu, history] = await Promise.all([
+      this.fetchBalanceKoinu(address),
+      this.fetchSpendHistory(address),
+    ]);
+
+    const utxoCount = BigInt(balanceKoinu) > 0n ? await this.fetchUtxoCount(address) : 0;
+
+    return {
+      address,
+      balanceKoinu,
+      utxoCount,
+      spendCount: history.spendCount,
+      firstSpend: history.firstSpend,
+    };
   }
 
   async getTopRichList(limit: number): Promise<RichListEntry[]> {
@@ -286,7 +418,7 @@ export class HttpUtxoIndexClient implements UtxoAuditProvider {
 }
 
 /**
- * HTTP client for Cardinals / DRC-20 holdings lookup (dogeuni-node compatible).
+ * HTTP client for Cardinals / DRC-20 holdings lookup (dogeuni-node POST /v3/drc20/address).
  */
 export class HttpCardinalsClient implements CardinalsProvider {
   private readonly baseUrl: string;
@@ -301,9 +433,12 @@ export class HttpCardinalsClient implements CardinalsProvider {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
-      const res = await fetch(`${this.baseUrl}/v3/drc20/address/list`, {
+      const res = await fetch(`${this.baseUrl}/v3/drc20/address`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
         body: JSON.stringify({ receive_address: address, limit: 100, offset: 0 }),
         signal: controller.signal,
       });
@@ -311,17 +446,29 @@ export class HttpCardinalsClient implements CardinalsProvider {
         return { total: 0, items: [] };
       }
       const json = (await res.json()) as {
-        data?: Array<{ tick?: string; amt?: string; balance?: string }>;
+        code?: number;
+        data?: Array<{
+          tick?: string;
+          amt?: string | number;
+          amt_sum?: string | number;
+          balance?: string | number;
+        }> | null;
         total?: number;
       };
+      if (json.code !== undefined && json.code !== 200) {
+        return { total: 0, items: [] };
+      }
       const items: CardinalsTokenBalance[] = (json.data ?? [])
-        .filter((item) => item.tick && (item.amt ?? item.balance ?? '0') !== '0')
-        .map((item) => ({
-          tick: item.tick!,
-          balance: item.amt ?? item.balance ?? '0',
-        }));
+        .map((item) => {
+          const rawBalance = item.amt ?? item.amt_sum ?? item.balance ?? '0';
+          return {
+            tick: item.tick ?? '',
+            balance: String(rawBalance).trim(),
+          };
+        })
+        .filter((item) => item.tick.length > 0 && item.balance.length > 0 && !/^0+(\.0+)?$/.test(item.balance));
       return {
-        total: json.total ?? items.length,
+        total: typeof json.total === 'number' && json.total >= items.length ? json.total : items.length,
         items,
       };
     } catch {

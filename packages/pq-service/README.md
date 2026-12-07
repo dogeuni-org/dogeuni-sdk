@@ -24,5 +24,5 @@ cd packages/pq-service
 npm install
 npm run build
 npm test
-PORT=8090 PQ_DB_PATH=./pq-registry.sqlite UTXO_API_URL=https://utxo.dogeuni.com npm start
+PORT=8090 PQ_DB_PATH=./pq-registry.sqlite UTXO_API_URL=https://utxo.dogeuni.com CARDINALS_API_URL=https://api.dogeuni.com npm start
 ```
